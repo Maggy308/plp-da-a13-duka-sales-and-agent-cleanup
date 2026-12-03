@@ -1,1 +1,2 @@
-pandas\nnumpy\nopenpyxl\njupyter\n
+pandas
+numpy
