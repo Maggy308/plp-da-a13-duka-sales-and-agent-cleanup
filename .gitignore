@@ -1,0 +1,11 @@
+# Generated source data (regenerate with generate_data.py)
+duka_sales.csv
+agents.csv
+agent_transactions.csv
+
+# Python and Jupyter runtime files
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
