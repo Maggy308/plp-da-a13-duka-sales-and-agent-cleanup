@@ -1,53 +1,86 @@
 import pandas as pd
+import numpy as np
+
 
 def clean_agent_data(txns, agents):
-    """Return (cleaned transactions, audit log).
+    """Return (clean_df, log) after auditing, cleaning and joining agent data.
 
-    Keeps first txn_id; normalizes txn_type; parses amounts and dates; median-imputes
-    invalid amounts with a flag; flags IQR outliers without deleting them; left-joins
-    county to retain transactions for unknown agents.
+    Keeps the first transaction for each txn_id; normalises txn_type to Deposit
+    or Withdrawal; converts amount and txn_date to numeric/ISO forms; median
+    imputes missing or invalid amounts within transaction type and flags them;
+    flags IQR outliers without deleting them; and left-joins the agent register
+    so transactions for unknown agents are retained for investigation.
     """
-    df = txns.copy()
+    data = txns.copy()
+    register = agents.copy()
     log = []
 
-    def record(rule, count, decision):
-        log.append({"rule": rule, "rows_affected": int(count), "decision": decision})
+    def record(step, rows, detail):
+        log.append({"step": step, "rows_affected": int(rows), "detail": detail})
 
-    before = len(df)
-    duplicate = df.duplicated("txn_id", keep="first")
-    df = df.loc[~duplicate].copy()
-    record("Duplicate txn_id", duplicate.sum(),
-           f"Removed duplicates, kept first occurrence ({before} -> {len(df)} rows).")
+    before = len(data)
+    duplicate_mask = data.duplicated(subset="txn_id", keep="first")
+    data = data.loc[~duplicate_mask].copy()
+    record("Remove duplicate transaction IDs", duplicate_mask.sum(),
+           f"Kept first occurrence; {before} -> {len(data)} rows")
 
-    labels = df["txn_type"].astype("string").str.strip().str.lower()
-    df["txn_type"] = labels.map({"deposit": "Deposit", "withdrawal": "Withdrawal"})
-    record("Transaction type normalization", df["txn_type"].isna().sum(),
-           "Trimmed whitespace and normalized case; unexpected labels remain missing for review.")
+    original_type = data["txn_type"].copy()
+    normalised_type = original_type.astype("string").str.strip().str.lower()
+    data["txn_type"] = normalised_type.map({
+        "deposit": "Deposit",
+        "withdrawal": "Withdrawal"
+    })
+    invalid_type = data["txn_type"].isna()
+    changed_type = original_type.astype("string").ne(data["txn_type"].astype("string"))
+    record("Standardise transaction type", changed_type.sum(),
+           "Trimmed spaces and normalised case to exactly Deposit/Withdrawal")
+    if invalid_type.any():
+        data = data.loc[~invalid_type].copy()
+        record("Remove unrecognised transaction types", invalid_type.sum(),
+               "Removed rows with no recognised transaction type")
 
-    amounts = pd.to_numeric(df["amount"], errors="coerce")
-    missing = amounts.isna()
-    median = amounts.dropna().median()
-    df["amount_imputed"] = missing
-    df["amount"] = amounts.fillna(median)
-    record("Missing/invalid amounts", missing.sum(),
-           f"Imputed with valid-amount median {median:.2f}; flagged imputed rows.")
+    numeric_amount = pd.to_numeric(data["amount"], errors="coerce")
+    data["amount_imputed"] = numeric_amount.isna()
+    data["amount"] = numeric_amount
+    type_medians = data.groupby("txn_type")["amount"].transform("median")
+    overall_median = data["amount"].median()
+    data["amount"] = data["amount"].fillna(type_medians).fillna(overall_median)
+    record("Impute missing or invalid amounts", data["amount_imputed"].sum(),
+           "Median by txn_type; amount_imputed identifies every substituted value")
 
-    df["txn_date"] = pd.to_datetime(
-        df["txn_date"].astype("string").str.replace("/", "-", regex=False),
-        errors="coerce", format="%Y-%m-%d"
-    )
-    record("Date parsing", df["txn_date"].isna().sum(),
-           "Normalized slash separators; unparseable dates remain missing.")
+    raw_date = data["txn_date"].astype("string")
+    standard_date = raw_date.str.replace("/", "-", regex=False)
+    parsed_date = pd.to_datetime(standard_date, format="%Y-%m-%d", errors="coerce")
+    bad_date = parsed_date.isna()
+    record("Standardise and parse transaction dates",
+           (raw_date.ne(standard_date).sum() + bad_date.sum()),
+           "Converted slash separators to hyphens and parsed YYYY-MM-DD")
+    data["txn_date"] = parsed_date
+    data = data.loc[~bad_date].copy()
 
-    q1, q3 = df["amount"].quantile([0.25, 0.75])
+    q1 = data["amount"].quantile(0.25)
+    q3 = data["amount"].quantile(0.75)
     iqr = q3 - q1
-    low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-    df["is_outlier"] = (df["amount"] < low) | (df["amount"] > high)
-    record("IQR amount outliers", df["is_outlier"].sum(),
-           f"Flagged outside [{low:.2f}, {high:.2f}]; retained for review.")
+    lower_fence = q1 - 1.5 * iqr
+    upper_fence = q3 + 1.5 * iqr
+    data["is_outlier"] = data["amount"].lt(lower_fence) | data["amount"].gt(upper_fence)
+    record("Flag IQR outliers", data["is_outlier"].sum(),
+           f"Retained values outside {lower_fence:.2f} to {upper_fence:.2f}")
 
-    merged = df.merge(agents[["agent_id", "county"]], on="agent_id",
-                      how="left", validate="many_to_one")
-    record("Unknown agent references", merged["county"].isna().sum(),
-           "Left join preserves unmatched transactions with county missing.")
-    return merged, pd.DataFrame(log)
+    register = register.drop_duplicates(subset="agent_id", keep="first")
+    merged = data.merge(
+        register[["agent_id", "county", "onboarded"]],
+        on="agent_id",
+        how="left",
+        validate="many_to_one",
+        indicator=True
+    )
+    unknown = merged["_merge"].eq("left_only")
+    merged["unknown_agent"] = unknown
+    record("Left-join agent register", unknown.sum(),
+           "Unknown agent IDs retained with missing county/onboarded values")
+    clean_df = merged.drop(columns="_merge")
+    clean_df["txn_date"] = clean_df["txn_date"].dt.strftime("%Y-%m-%d")
+    clean_df = clean_df.sort_values("txn_id").reset_index(drop=True)
+    record("Final row count", 0, f"Returned {len(clean_df)} rows")
+    return clean_df, pd.DataFrame(log)
